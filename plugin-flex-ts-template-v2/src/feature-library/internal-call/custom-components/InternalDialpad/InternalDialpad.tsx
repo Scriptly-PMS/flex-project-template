@@ -38,6 +38,19 @@ const InternalDialpad = (props: OwnProps) => {
   const pendingWorkerQueries = useRef(new Set<WorkerQuery>());
 
   const {
+    selectItem: agentComboboxSelectItem,
+    setInputValue: agentComboboxSetInputValue,
+    ...agentComboboxState
+  } = useCombobox({
+    items: workerList,
+    inputValue: inputText,
+    itemToString: (item) => (item ? item.attributes.full_name || item.friendly_name : ''),
+    onInputValueChange: ({ inputValue }) => setInputText(inputValue as string),
+    onIsOpenChange: ({ isOpen, inputValue }) => handleOpenChange(isOpen, inputValue),
+    onSelectedItemChange: ({ selectedItem }) => setSelectedWorker(selectedItem || null),
+  });
+
+  const {
     selectItem: queueComboboxSelectItem,
     setInputValue: queueComboboxSetInputValue,
     ...queueComboboxState
@@ -163,6 +176,10 @@ const InternalDialpad = (props: OwnProps) => {
 
     if (selectedWorker && inputText !== selectedWorker.attributes.full_name) {
       setSelectedWorker(null);
+      // Manually reset Paste combobox state to match our state. Otherwise picking the same agent again
+      // isn't a change to the combobox, so it never reports the selection and the call button stays off.
+      agentComboboxSelectItem(null as any);
+      agentComboboxSetInputValue(inputText);
     }
   }, [inputText]);
 
@@ -177,12 +194,14 @@ const InternalDialpad = (props: OwnProps) => {
     }
   }, [inputTextQueue]);
 
-  const handleOpenChange = (isOpen?: boolean) => {
+  // Downshift passes the box's new value with the open change. inputText can still hold the value from
+  // before the keystroke that opened the dropdown.
+  const handleOpenChange = (isOpen?: boolean, boxText = inputText) => {
     if (isOpen !== true) {
       return;
     }
     canLoadWorkers.current = true;
-    if (inputText === '') {
+    if (boxText === '') {
       // Search on every open with an empty box. The list may still hold an earlier search's results.
       loadAllWorkers();
     }
@@ -235,13 +254,9 @@ const InternalDialpad = (props: OwnProps) => {
                 <Combobox
                   autocomplete
                   items={workerList}
-                  inputValue={inputText}
-                  itemToString={(item) => item.attributes.full_name || item.friendly_name}
                   labelText={templates[StringTemplates.SelectAgent]()}
-                  onInputValueChange={({ inputValue }) => setInputText(inputValue as string)}
-                  onIsOpenChange={({ isOpen }) => handleOpenChange(isOpen)}
-                  onSelectedItemChange={({ selectedItem }) => setSelectedWorker(selectedItem)}
                   optionTemplate={(item) => <>{item.attributes.full_name || item.friendly_name}</>}
+                  state={{ ...agentComboboxState }}
                 />
                 <Flex hAlignContent="center">
                   <IconButton variant="primary" icon="Call" disabled={!selectedWorker} onClick={makeCallToAgent} />

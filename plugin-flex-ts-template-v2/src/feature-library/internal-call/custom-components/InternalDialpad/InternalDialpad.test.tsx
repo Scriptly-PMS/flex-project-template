@@ -185,16 +185,17 @@ describe('InternalDialpad agent search', () => {
     await respond(lastSearch(), [ahmed]);
     const searchesBeforeBackspace = searches.length;
 
+    // Pause longer than the debounce between deletions, so every partial name sends its own search.
     const name = 'Ahmed Syed';
     for (let length = name.length - 1; length >= 0; length -= 1) {
       typeAgent(name.slice(0, length));
       // eslint-disable-next-line no-await-in-loop
-      await advance(30);
+      await advance(300);
     }
-    await advance(300);
 
     // Answer the newest search first and the older ones after it, as a slow network can.
     const newSearches = searches.slice(searchesBeforeBackspace).reverse();
+    expect(newSearches.length).toBeGreaterThan(1);
     for (const search of newSearches) {
       // eslint-disable-next-line no-await-in-loop
       await respond(search, search.expression.includes('CONTAINS') ? [ahmed] : everyone);
@@ -226,6 +227,24 @@ describe('InternalDialpad agent search', () => {
     expect(listedAgents()).toEqual(['Ahmed Syed', 'Annetta Walker-Russell']);
   });
 
+  it('searches only for the typed text when the user types into a closed, empty box', async () => {
+    renderDialpad();
+    await openDropdown();
+    await respond(searches[0], everyone);
+    fireEvent.blur(agentInput());
+    await flush();
+
+    typeAgent('A');
+    await flush();
+
+    expect(searches).toHaveLength(1);
+
+    await advance(300);
+
+    expect(searches).toHaveLength(2);
+    expect(lastSearch().expression).toContain('CONTAINS "A"');
+  });
+
   it('searches again when the dropdown is reopened with an empty box', async () => {
     renderDialpad();
     await openDropdown();
@@ -252,6 +271,52 @@ describe('InternalDialpad agent search', () => {
     await flush();
     expect(consoleError).not.toHaveBeenCalled();
     consoleError.mockRestore();
+  });
+
+  it('can call the same agent again after their name is cleared and they are picked again', async () => {
+    const { container } = renderDialpad();
+    const callButton = () => container.querySelector('button[icon="Call"]') as HTMLButtonElement;
+    await openDropdown();
+    await respond(searches[0], everyone);
+
+    fireEvent.click(screen.getByText('Ahmed Syed'));
+    await advance(300);
+    await respond(lastSearch(), [ahmed]);
+
+    typeAgent('');
+    await advance(300);
+    await respond(lastSearch(), everyone);
+
+    expect(callButton().disabled).toBe(true);
+
+    await openDropdown();
+    fireEvent.click(screen.getByText('Ahmed Syed'));
+    await advance(300);
+
+    expect(agentInput().value).toBe('Ahmed Syed');
+    expect(callButton().disabled).toBe(false);
+
+    fireEvent.click(callButton());
+
+    expect(makeInternalCall).toHaveBeenCalledWith(manager, ahmed);
+  });
+
+  it('keeps the partial name in the box when the user edits a selected name', async () => {
+    renderDialpad();
+    await openDropdown();
+    await respond(searches[0], everyone);
+
+    fireEvent.click(screen.getByText('Ahmed Syed'));
+    await advance(300);
+    const searchesBeforeEdit = searches.length;
+    typeAgent('Ahmed Sy');
+    await advance(300);
+
+    expect(agentInput().value).toBe('Ahmed Sy');
+    // Resetting the combobox selection must not briefly clear the box and reload every agent.
+    expect(searches.slice(searchesBeforeEdit).map((search) => search.expression)).toEqual([
+      `data.attributes.contact_uri != "${MY_CONTACT_URI}" AND (data.attributes.full_name CONTAINS "Ahmed Sy" OR data.friendly_name CONTAINS "Ahmed Sy")`,
+    ]);
   });
 
   it('enables the call button once an agent is selected and calls that agent', async () => {
