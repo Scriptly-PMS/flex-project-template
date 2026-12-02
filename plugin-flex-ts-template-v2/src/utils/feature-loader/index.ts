@@ -53,6 +53,7 @@ export const initFeatures = (flex: typeof Flex, manager: Flex.Manager) => {
 
   // Register built-in hooks
   Actions.addHook(flex, manager, 'built-in TaskRouterService', TaskRouterReplaceCompleteTask);
+  Strings.addHook(flex, manager, 'built-in TaskRouterService', TaskRouterReplaceCompleteTask);
   Events.addHook(flex, manager, 'built-in Sync client', SyncClientTokenUpdated);
   Logger.addHook(flex, manager, 'built-in logger to browser console', SendLogsToBrowserConsole);
 
