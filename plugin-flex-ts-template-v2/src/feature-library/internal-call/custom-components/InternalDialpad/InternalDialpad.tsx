@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { IconButton, Manager, WorkerAttributes, Template, templates, IQueue } from '@twilio/flex-ui';
 import { Box } from '@twilio-paste/core/box';
 import { Combobox, useCombobox } from '@twilio-paste/core/combobox';
@@ -12,21 +12,30 @@ import { Worker as InstantQueryWorker } from '../../../../types/sync/InstantQuer
 import { isCallAgentEnabled, isCallQueueEnabled } from '../../config';
 import { makeInternalCall, makeInternalCallToQueue } from '../../helpers/internalCall';
 import { StringTemplates } from '../../flex-hooks/strings';
+import logger from '../../../../utils/logger';
 
 export interface OwnProps {
   manager: Manager;
 }
+
+type WorkerQuery = Awaited<ReturnType<Manager['insightsClient']['instantQuery']>>;
 
 const InternalDialpad = (props: OwnProps) => {
   const [inputText, setInputText] = useState('');
   const [inputTextQueue, setInputTextQueue] = useState('');
   const [selectedWorker, setSelectedWorker] = useState(null as InstantQueryWorker | null);
   const [selectedQueue, setSelectedQueue] = useState(null as IQueue | null);
-  const [canLoadWorkers, setCanLoadWorkers] = useState(false);
   const [workerList, setWorkerList] = useState([] as InstantQueryWorker[]);
   const [queueList, setQueueList] = useState([] as IQueue[]);
   const [initialQueueList, setInitialQueueList] = useState([] as IQueue[]);
   const { workspaceClient } = Manager.getInstance();
+  // Set once the user first opens the agent dropdown, so the list isn't loaded before anyone needs it.
+  const canLoadWorkers = useRef(false);
+  // Each agent search gets a number, and only the newest one may set the list. Searches can be answered
+  // out of order, and an older answer must not replace a newer one.
+  const latestWorkerSearch = useRef(0);
+  // Searches still waiting for an answer, so the dialpad can stop listening to them when it closes.
+  const pendingWorkerQueries = useRef(new Set<WorkerQuery>());
 
   const {
     selectItem: queueComboboxSelectItem,
@@ -42,15 +51,25 @@ const InternalDialpad = (props: OwnProps) => {
   });
 
   const setWorkers = async (query = '') => {
-    if (!canLoadWorkers || !props.manager.workerClient) {
-      // canLoadWorkers is in place so that we wait until the user has opened the combobox before loading the workers list.
+    if (!canLoadWorkers.current || !props.manager.workerClient) {
       return;
     }
+    latestWorkerSearch.current += 1;
+    const searchId = latestWorkerSearch.current;
     const { contact_uri: worker_contact_uri } = props.manager.workerClient.attributes as WorkerAttributes;
     const { taskrouter_offline_activity_sid } = props.manager.serviceConfiguration;
 
     const workerQuery = await props.manager.insightsClient.instantQuery('tr-worker');
-    workerQuery.on('searchResult', (items: { [key: string]: InstantQueryWorker }) => {
+    if (searchId !== latestWorkerSearch.current) {
+      // A newer search started, or the dialpad closed, while this one was being set up.
+      return;
+    }
+    pendingWorkerQueries.current.add(workerQuery);
+    workerQuery.once('searchResult', (items: { [key: string]: InstantQueryWorker }) => {
+      pendingWorkerQueries.current.delete(workerQuery);
+      if (searchId !== latestWorkerSearch.current) {
+        return;
+      }
       const initialList = Object.keys(items).map((workerSid: string) => items[workerSid]);
       const availableList = initialList.filter(
         (worker) => worker.worker_activity_sid !== taskrouter_offline_activity_sid,
@@ -60,7 +79,13 @@ const InternalDialpad = (props: OwnProps) => {
 
     const appendQuery = ` AND ${query}`;
 
-    workerQuery.search(`data.attributes.contact_uri != "${worker_contact_uri}"${query === '' ? '' : appendQuery}`);
+    workerQuery
+      .search(`data.attributes.contact_uri != "${worker_contact_uri}"${query === '' ? '' : appendQuery}`)
+      .catch((error) => {
+        pendingWorkerQueries.current.delete(workerQuery);
+        workerQuery.removeAllListeners('searchResult');
+        logger.error('[internal-call] Agent search failed', error);
+      });
   };
 
   // async function to retrieve the task queues from the tr sdk
@@ -80,13 +105,28 @@ const InternalDialpad = (props: OwnProps) => {
     );
   };
 
-  const handleWorkersListUpdate = debounce(
-    (e) => {
-      setWorkers(e ? `(data.attributes.full_name CONTAINS "${e}" OR data.friendly_name CONTAINS "${e}")` : '');
-    },
-    250,
-    { maxWait: 1000 },
+  // One debounced function for the dialpad's lifetime. Creating it on every render meant it never waited
+  // for typing to pause, so each keystroke sent its own search.
+  const setWorkersRef = useRef(setWorkers);
+  setWorkersRef.current = setWorkers;
+  const handleWorkersListUpdate = useMemo(
+    () =>
+      debounce(
+        (e: string) => {
+          setWorkersRef.current(
+            e ? `(data.attributes.full_name CONTAINS "${e}" OR data.friendly_name CONTAINS "${e}")` : '',
+          );
+        },
+        250,
+        { maxWait: 1000 },
+      ),
+    [],
   );
+
+  const loadAllWorkers = () => {
+    handleWorkersListUpdate.cancel();
+    setWorkers();
+  };
 
   const handleQueueListUpdate = () => {
     setQueueList(
@@ -99,15 +139,27 @@ const InternalDialpad = (props: OwnProps) => {
   };
 
   useEffect(() => {
-    setWorkers();
-  }, [canLoadWorkers]);
+    const pendingQueries = pendingWorkerQueries.current;
+    return () => {
+      // Ignore any answer that arrives after the dialpad closes.
+      latestWorkerSearch.current += 1;
+      handleWorkersListUpdate.cancel();
+      pendingQueries.forEach((query) => query.removeAllListeners('searchResult'));
+      pendingQueries.clear();
+    };
+  }, []);
 
   useEffect(() => {
     handleQueueListUpdate();
   }, [initialQueueList]);
 
   useEffect(() => {
-    handleWorkersListUpdate(inputText);
+    if (inputText === '') {
+      // The box was cleared: list every agent again now, not after the debounce.
+      loadAllWorkers();
+    } else {
+      handleWorkersListUpdate(inputText);
+    }
 
     if (selectedWorker && inputText !== selectedWorker.attributes.full_name) {
       setSelectedWorker(null);
@@ -126,8 +178,13 @@ const InternalDialpad = (props: OwnProps) => {
   }, [inputTextQueue]);
 
   const handleOpenChange = (isOpen?: boolean) => {
-    if (isOpen === true && inputText === '' && workerList.length === 0) {
-      setCanLoadWorkers(true);
+    if (isOpen !== true) {
+      return;
+    }
+    canLoadWorkers.current = true;
+    if (inputText === '') {
+      // Search on every open with an empty box. The list may still hold an earlier search's results.
+      loadAllWorkers();
     }
   };
 
