@@ -26,7 +26,7 @@ on:
 jobs:
   terraform_deploy:
     environment: ${{ inputs.environment }}
-    runs-on: flex-deploy
+    runs-on: ubuntu-24.04 # Scriptly fork: upstream uses a self-hosted "flex-deploy" runner, which this org does not have. Keep on upstream syncs.
     name: Terraform
     env:
       ENCRYPTION_KEY: ${{ secrets.TF_ENCRYPTION_KEY }}
